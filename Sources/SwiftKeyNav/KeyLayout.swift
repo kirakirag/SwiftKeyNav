@@ -3,7 +3,7 @@ import AppKit
 import Carbon.HIToolbox
 
 /// Translates key presses by physical key position on non-Latin keyboard layouts
-/// non-Latin keyboard layouts into the user's active ASCII-capable Latin layout,
+/// into the user's active ASCII-capable Latin layout,
 /// so shortcuts like `j`, `k`, `q`, or `⌘,` behave identically regardless of input source.
 ///
 /// Leave `NSText` first responders untranslated so normal typing stays in the user's script.
@@ -49,7 +49,7 @@ public enum KeyLayout {
                 UInt16(kUCKeyActionDown),
                 shift ? UInt32(shiftKey >> 8) & 0xFF : 0,
                 UInt32(LMGetKbdType()),
-                OptionBits(kUCKeyTranslateNoDeadKeysBit),
+                OptionBits(kUCKeyTranslateNoDeadKeysMask),
                 &deadKeys,
                 chars.count,
                 &length,

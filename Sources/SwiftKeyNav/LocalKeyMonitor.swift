@@ -48,33 +48,44 @@ public final class LocalKeyMonitor {
     ) {
         stop()
         token = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { original in
-            let isText = original.window?.firstResponder is NSText
-            let event = isText ? original : KeyLayout.latin(original)
-            if ignoreAttachedSheets, event.window?.attachedSheet != nil {
-                return event
-            }
-            let flags = event.modifierFlags
-            let rawChars = event.charactersIgnoringModifiers?.lowercased() ?? ""
-            let keyCode = event.keyCode
-            // Normalize Delete/Backspace across modifier combinations (⌘⌫ reports inconsistently).
-            let normalizedKey = keyCode == KeyCode.delete ? "\u{7f}" : rawChars
-            let chord = KeyChord(
-                key: normalizedKey,
-                command: flags.contains(.command),
-                shift: flags.contains(.shift),
-                option: flags.contains(.option),
-                control: flags.contains(.control)
-            )
-            let ctx = KeyEventContext(
-                chord: chord,
-                keyCode: keyCode,
-                special: SpecialKey.from(keyCode: keyCode),
-                isRepeat: event.isARepeat,
-                isTextFieldFocused: isText
-            )
-            let handled = MainActor.assumeIsolated { handler(ctx, event) }
-            return handled ? nil : event
+            Self.route(original, ignoreAttachedSheets: ignoreAttachedSheets, handler: handler)
         }
+    }
+
+    static func route(
+        _ original: NSEvent,
+        ignoreAttachedSheets: Bool,
+        handler: @MainActor (KeyEventContext, NSEvent) -> Bool
+    ) -> NSEvent? {
+        if ignoreAttachedSheets, let window = original.window,
+           window.attachedSheet != nil || window.sheetParent != nil {
+            return original
+        }
+        let isText = original.window?.firstResponder is NSText
+        let event = isText ? original : KeyLayout.latin(original)
+        let flags = event.modifierFlags
+        let rawChars = event.charactersIgnoringModifiers?.lowercased() ?? ""
+        let keyCode = event.keyCode
+        // Normalize Delete/Backspace across modifier combinations (⌘⌫ reports inconsistently).
+        let normalizedKey = keyCode == KeyCode.delete ? "\u{7f}" : rawChars
+        let chord = KeyChord(
+            key: normalizedKey,
+            command: flags.contains(.command),
+            shift: flags.contains(.shift),
+            option: flags.contains(.option),
+            control: flags.contains(.control)
+        )
+        let ctx = KeyEventContext(
+            chord: chord,
+            keyCode: keyCode,
+            special: SpecialKey.from(keyCode: keyCode),
+            isRepeat: event.isARepeat,
+            isTextFieldFocused: isText
+        )
+        let handled = handler(ctx, event)
+        // Translation is for shortcut matching only. AppKit and other
+        // responders must receive the original input if nobody handled it.
+        return handled ? nil : original
     }
 
     public func stop() {
@@ -85,15 +96,40 @@ public final class LocalKeyMonitor {
     }
 }
 
-private struct LocalKeyMonitorModifier: ViewModifier {
+struct KeyMonitorAnchor: NSViewRepresentable {
     let ignoreAttachedSheets: Bool
     let handler: @MainActor (KeyEventContext, NSEvent) -> Bool
-    @State private var monitor = LocalKeyMonitor()
 
-    func body(content: Content) -> some View {
-        content
-            .onAppear { monitor.start(ignoreAttachedSheets: ignoreAttachedSheets, handler: handler) }
-            .onDisappear { monitor.stop() }
+    final class Host: NSView {
+        let monitor = LocalKeyMonitor()
+        var handler: (@MainActor (KeyEventContext, NSEvent) -> Bool)?
+        var ignoreAttachedSheets = true
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            monitor.stop()
+            guard window != nil else { return }
+            monitor.start(ignoreAttachedSheets: false) { [weak self] ctx, event in
+                guard let self, let window = self.window, event.window === window,
+                      !self.isHiddenOrHasHiddenAncestor else { return false }
+                if self.ignoreAttachedSheets, window.attachedSheet != nil || window.sheetParent != nil {
+                    return false
+                }
+                return self.handler?(ctx, event) ?? false
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> Host { Host(frame: .zero) }
+
+    func updateNSView(_ view: Host, context: Context) {
+        view.ignoreAttachedSheets = ignoreAttachedSheets
+        view.handler = handler
+    }
+
+    static func dismantleNSView(_ view: Host, coordinator: ()) {
+        view.monitor.stop()
+        view.handler = nil
     }
 }
 
@@ -103,6 +139,10 @@ public extension View {
         ignoreAttachedSheets: Bool = true,
         perform handler: @escaping @MainActor (KeyEventContext, NSEvent) -> Bool
     ) -> some View {
-        modifier(LocalKeyMonitorModifier(ignoreAttachedSheets: ignoreAttachedSheets, handler: handler))
+        background {
+            KeyMonitorAnchor(ignoreAttachedSheets: ignoreAttachedSheets, handler: handler)
+                .frame(width: 0, height: 0)
+                .allowsHitTesting(false)
+        }
     }
 }

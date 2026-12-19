@@ -24,5 +24,9 @@ let package = Package(
             name: "SwiftKeyNavCoreTests",
             dependencies: ["SwiftKeyNavCore"]
         ),
+        .testTarget(
+            name: "SwiftKeyNavTests",
+            dependencies: ["SwiftKeyNav"]
+        ),
     ]
 )

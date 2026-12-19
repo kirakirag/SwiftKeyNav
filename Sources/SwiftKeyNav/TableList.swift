@@ -100,8 +100,7 @@ public struct TableList<Item: Identifiable & Equatable, Row: View>: NSViewRepres
             coordinator?.key(ch, row: table?.selectedRow ?? -1) ?? false
         }
         table.isSelectable = { [weak coordinator = context.coordinator] i in
-            guard let c = coordinator, i >= 0, i < c.items.count else { return true }
-            return c.parent?.isSelectable?(c.items[i]) ?? true
+            coordinator?.canSelect(i) ?? false
         }
         table.onDownAtEnd = { [weak coordinator = context.coordinator] in
             coordinator?.parent?.onReachEnd?()
@@ -120,6 +119,8 @@ public struct TableList<Item: Identifiable & Equatable, Row: View>: NSViewRepres
 
     public func updateNSView(_ scroll: NSScrollView, context: Context) {
         let c = context.coordinator
+        c.applying = true
+        defer { c.applying = false }
         c.parent = self
         if items != c.items {
             let changed = RowDiff.changedRows(old: c.items, new: items)
@@ -136,8 +137,17 @@ public struct TableList<Item: Identifiable & Equatable, Row: View>: NSViewRepres
         c.applySelection()
         if focusRequest != c.focusRequest, let table = c.table {
             c.focusRequest = focusRequest
-            DispatchQueue.main.async { table.window?.makeFirstResponder(table) }
+            DispatchQueue.main.async { [weak c, weak table] in
+                guard let c, let table, c.table === table else { return }
+                table.window?.makeFirstResponder(table)
+            }
         }
+    }
+
+    public static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
+        coordinator.dwellTask?.cancel()
+        coordinator.table = nil
+        coordinator.parent = nil
     }
 
     @MainActor
@@ -146,8 +156,9 @@ public struct TableList<Item: Identifiable & Equatable, Row: View>: NSViewRepres
         weak var table: KeyTable?
         var items: [Item] = []
         var focusRequest = 0
-        private var applying = false
-        private var dwellTask: Task<Void, Never>?
+        fileprivate var applying = false
+        private(set) var dwellTask: Task<Void, Never>?
+        private var dwellID: Item.ID?
         private var menuActions: [() -> Void] = []
 
         public func numberOfRows(in tableView: NSTableView) -> Int { items.count }
@@ -158,20 +169,26 @@ public struct TableList<Item: Identifiable & Equatable, Row: View>: NSViewRepres
             return h
         }
 
+        func canSelect(_ row: Int) -> Bool {
+            guard items.indices.contains(row), let parent else { return false }
+            return parent.isSelectable?(items[row]) ?? true
+        }
+
         public func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
-            guard let isSelectable = parent?.isSelectable, row >= 0, row < items.count else { return true }
-            return isSelectable(items[row])
+            canSelect(row)
         }
 
         public func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
             guard let parent, row >= 0, row < items.count else { return nil }
             let cell = tableView.makeView(withIdentifier: HostCell.id, owner: nil) as? HostCell ?? HostCell()
             cell.show(AnyView(parent.row(items[row])))
-            if let onRowShown = parent.onRowShown {
-                DispatchQueue.main.async { onRowShown(row) }
-            }
-            if row == items.count - 1, let onReachEnd = parent.onReachEnd {
-                DispatchQueue.main.async { onReachEnd() }
+            if parent.onRowShown != nil || (row == items.count - 1 && parent.onReachEnd != nil) {
+                let id = items[row].id
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.items.indices.contains(row), self.items[row].id == id else { return }
+                    self.parent?.onRowShown?(row)
+                    if row == self.items.count - 1 { self.parent?.onReachEnd?() }
+                }
             }
             return cell
         }
@@ -183,16 +200,17 @@ public struct TableList<Item: Identifiable & Equatable, Row: View>: NSViewRepres
         }
 
         @objc func doubleClicked() {
+            guard parent?.activateOnSingleClick != true else { return }
             activate(row: table?.clickedRow ?? -1)
         }
 
         func activate(row r: Int) {
-            guard let onActivate = parent?.onActivate, r >= 0, r < items.count else { return }
+            guard canSelect(r), let onActivate = parent?.onActivate else { return }
             onActivate(items[r])
         }
 
         func key(_ ch: Character, row r: Int) -> Bool {
-            guard let onKey = parent?.onKey, r >= 0, r < items.count else { return false }
+            guard canSelect(r), let onKey = parent?.onKey else { return false }
             return onKey(items[r], ch)
         }
 
@@ -223,28 +241,37 @@ public struct TableList<Item: Identifiable & Equatable, Row: View>: NSViewRepres
             if id != parent.selection { parent.selection = id }
             if r >= 0 { table.scrollRowToVisible(r) }
             dwellTask?.cancel()
-            if r >= 0 && r < items.count, let onDwell = parent.onDwell {
-                let item = items[r]
+            dwellID = nil
+            if canSelect(r), parent.onDwell != nil {
+                let id = items[r].id
+                dwellID = id
                 let delay = parent.dwellDuration
-                dwellTask = Task {
-                    try? await Task.sleep(for: delay)
-                    if !Task.isCancelled { onDwell(item) }
+                dwellTask = Task { [weak self] in
+                    do { try await Task.sleep(for: delay) } catch { return }
+                    guard let self, let row = self.table?.selectedRow, self.canSelect(row),
+                          self.items[row].id == id, self.parent?.selection == id else { return }
+                    self.parent?.onDwell?(self.items[row])
                 }
             }
         }
 
         func applySelection() {
             guard let table, let parent else { return }
-            let want = parent.selection.flatMap { id in items.firstIndex { $0.id == id } } ?? -1
+            let want = parent.selection.flatMap { id in items.firstIndex { $0.id == id } }
+                .flatMap { canSelect($0) ? $0 : nil } ?? -1
+            // An insertion can move the selected item without changing the
+            // user's choice. Preserve its pending callback across the reload.
+            if want < 0 || dwellID != parent.selection || parent.onDwell == nil {
+                dwellTask?.cancel()
+                dwellID = nil
+            }
             guard want != table.selectedRow else { return }
-            applying = true
             if want >= 0 {
                 table.selectRowIndexes([want], byExtendingSelection: false)
                 table.scrollRowToVisible(want)
             } else {
                 table.deselectAll(nil)
             }
-            applying = false
         }
     }
 

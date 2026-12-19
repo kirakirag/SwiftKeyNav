@@ -75,6 +75,22 @@ final class SwiftKeyNavCoreTests: XCTestCase {
         XCTAssertNil(RowDiff.changedRows(old: a, new: shorter))
     }
 
+    func testListMotionNeverProbesAStaleRowOrOverflowsPageSize() {
+        let moves: [ListMotion.Move] = [.up, .down, .home, .end, .pageUp(Int.max), .pageDown(Int.max)]
+        for move in moves {
+            for selection in [-1, 0, 1, 2, 3, NSNotFound] {
+                let result = ListMotion.target(move, selected: selection, firstVisible: NSNotFound, count: 3) {
+                    XCTAssertTrue((0..<3).contains($0))
+                    return $0 == 1
+                }
+                XCTAssertEqual(result, 1)
+            }
+            XCTAssertNil(ListMotion.target(move, selected: 42, firstVisible: 0, count: 2) { _ in false })
+        }
+        XCTAssertEqual(ListMotion.target(.pageDown(Int.max), selected: 1, firstVisible: 0, count: 5), 4)
+        XCTAssertEqual(ListMotion.target(.pageDown(5), selected: -1, firstVisible: 2, count: 10), 2)
+    }
+
     func testSectionJump() {
         let sections = ["all", "pdfs", "recent", "settings"]
         XCTAssertEqual(SectionJump.section(forPlainKey: "q", in: sections), "all")
@@ -84,5 +100,8 @@ final class SwiftKeyNavCoreTests: XCTestCase {
         XCTAssertEqual(SectionJump.section(forCommandDigit: "1", in: sections), "all")
         XCTAssertEqual(SectionJump.section(forCommandDigit: "4", in: sections), "settings")
         XCTAssertNil(SectionJump.section(forCommandDigit: "5", in: sections))
+        XCTAssertNil(SectionJump.section(forCommandDigit: "01", in: sections))
+        XCTAssertNil(SectionJump.section(forCommandDigit: "+1", in: sections))
+        XCTAssertNil(SectionJump.section(forCommandDigit: "10", in: Array(1...10)))
     }
 }

@@ -35,7 +35,7 @@ public enum SectionJump {
     }
 
     public static func section<S>(forCommandDigit key: String, in sections: [S]) -> S? {
-        guard let n = Int(key), n >= 1, n <= sections.count else { return nil }
+        guard key.utf8.count == 1, let n = Int(key), n >= 1, n <= sections.count else { return nil }
         return sections[n - 1]
     }
 }
