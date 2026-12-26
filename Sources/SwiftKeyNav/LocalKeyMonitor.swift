@@ -46,10 +46,12 @@ public final class LocalKeyMonitor {
         ignoreAttachedSheets: Bool = true,
         handler: @escaping @MainActor (KeyEventContext, NSEvent) -> Bool
     ) {
+        install { Self.route($0, ignoreAttachedSheets: ignoreAttachedSheets, handler: handler) }
+    }
+
+    fileprivate func install(_ route: @escaping @MainActor (NSEvent) -> NSEvent?) {
         stop()
-        token = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { original in
-            Self.route(original, ignoreAttachedSheets: ignoreAttachedSheets, handler: handler)
-        }
+        token = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { route($0) }
     }
 
     static func route(
@@ -64,28 +66,20 @@ public final class LocalKeyMonitor {
         let isText = original.window?.firstResponder is NSText
         let event = isText ? original : KeyLayout.latin(original)
         let flags = event.modifierFlags
-        let rawChars = event.charactersIgnoringModifiers?.lowercased() ?? ""
-        let keyCode = event.keyCode
-        // Normalize Delete/Backspace across modifier combinations (⌘⌫ reports inconsistently).
-        let normalizedKey = keyCode == KeyCode.delete ? "\u{7f}" : rawChars
+        let code = event.keyCode
+        // ⌘⌫ reports inconsistent characters across layouts.
+        let key = code == KeyCode.delete ? "\u{7f}" : (event.charactersIgnoringModifiers?.lowercased() ?? "")
         let chord = KeyChord(
-            key: normalizedKey,
-            command: flags.contains(.command),
-            shift: flags.contains(.shift),
-            option: flags.contains(.option),
-            control: flags.contains(.control)
+            key: key, command: flags.contains(.command), shift: flags.contains(.shift),
+            option: flags.contains(.option), control: flags.contains(.control)
         )
-        let ctx = KeyEventContext(
-            chord: chord,
-            keyCode: keyCode,
-            special: SpecialKey.from(keyCode: keyCode),
-            isRepeat: event.isARepeat,
-            isTextFieldFocused: isText
+        let context = KeyEventContext(
+            chord: chord, keyCode: code, special: SpecialKey.from(keyCode: code),
+            isRepeat: event.isARepeat, isTextFieldFocused: isText
         )
-        let handled = handler(ctx, event)
         // Translation is for shortcut matching only. AppKit and other
         // responders must receive the original input if nobody handled it.
-        return handled ? nil : original
+        return handler(context, event) ? nil : original
     }
 
     public func stop() {
@@ -107,15 +101,12 @@ struct KeyMonitorAnchor: NSViewRepresentable {
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            monitor.stop()
-            guard window != nil else { return }
-            monitor.start(ignoreAttachedSheets: false) { [weak self] ctx, event in
+            guard window != nil else { return monitor.stop() }
+            // Filter before translating. Other windows may have their own monitors.
+            monitor.install { [weak self] event in
                 guard let self, let window = self.window, event.window === window,
-                      !self.isHiddenOrHasHiddenAncestor else { return false }
-                if self.ignoreAttachedSheets, window.attachedSheet != nil || window.sheetParent != nil {
-                    return false
-                }
-                return self.handler?(ctx, event) ?? false
+                      !self.isHiddenOrHasHiddenAncestor, let handler = self.handler else { return event }
+                return LocalKeyMonitor.route(event, ignoreAttachedSheets: self.ignoreAttachedSheets, handler: handler)
             }
         }
     }
