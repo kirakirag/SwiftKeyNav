@@ -93,18 +93,6 @@ public struct TableList<Item: Identifiable & Equatable, Row: View>: NSViewRepres
         table.target = context.coordinator
         table.action = #selector(Coordinator.singleClicked)
         table.doubleAction = #selector(Coordinator.doubleClicked)
-        table.activate = { [weak coordinator = context.coordinator, weak table] in
-            coordinator?.activate(row: table?.selectedRow ?? -1)
-        }
-        table.onKey = { [weak coordinator = context.coordinator, weak table] ch in
-            coordinator?.key(ch, row: table?.selectedRow ?? -1) ?? false
-        }
-        table.isSelectable = { [weak coordinator = context.coordinator] i in
-            coordinator?.canSelect(i) ?? false
-        }
-        table.onDownAtEnd = { [weak coordinator = context.coordinator] in
-            coordinator?.parent?.onReachEnd?()
-        }
         if contextMenu != nil {
             table.menu = NSMenu()
             table.menu?.delegate = context.coordinator
@@ -121,22 +109,20 @@ public struct TableList<Item: Identifiable & Equatable, Row: View>: NSViewRepres
         let c = context.coordinator
         c.applying = true
         defer { c.applying = false }
+        let previous = c.parent
         c.parent = self
-        if items != c.items {
-            let changed = RowDiff.changedRows(old: c.items, new: items)
-            c.items = items
-            if items.isEmpty { c.table?.scroll(.zero) }
-            if changed == nil {
-                c.table?.reloadData()
-            } else if let changed, !changed.isEmpty {
+        let oldItems = previous?.items ?? []
+        // Preserve Array's fast equality check for selection-only updates.
+        if items != oldItems {
+            if let changed = RowDiff.changedRows(old: oldItems, new: items) {
                 c.table?.reloadData(forRowIndexes: changed, columnIndexes: [0])
+            } else {
+                if items.isEmpty { c.table?.scroll(.zero) }
+                c.table?.reloadData()
             }
-        } else {
-            c.items = items
         }
         c.applySelection()
-        if focusRequest != c.focusRequest, let table = c.table {
-            c.focusRequest = focusRequest
+        if focusRequest != (previous?.focusRequest ?? 0), let table = c.table {
             DispatchQueue.main.async { [weak c, weak table] in
                 guard let c, let table, c.table === table else { return }
                 table.window?.makeFirstResponder(table)
@@ -154,19 +140,18 @@ public struct TableList<Item: Identifiable & Equatable, Row: View>: NSViewRepres
     public final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate {
         var parent: TableList?
         weak var table: KeyTable?
-        var items: [Item] = []
-        var focusRequest = 0
+        private var items: [Item] { parent?.items ?? [] }
         fileprivate var applying = false
         private(set) var dwellTask: Task<Void, Never>?
         private var dwellID: Item.ID?
-        private var menuActions: [() -> Void] = []
+        private var menuEntries: [MenuEntry] = []
 
         public func numberOfRows(in tableView: NSTableView) -> Int { items.count }
 
         public func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
             guard let parent else { return tableView.rowHeight }
-            guard row >= 0, row < items.count, let h = parent.heightOf?(items[row]) else { return parent.rowHeight }
-            return h
+            guard items.indices.contains(row) else { return parent.rowHeight }
+            return parent.heightOf?(items[row]) ?? parent.rowHeight
         }
 
         func canSelect(_ row: Int) -> Bool {
@@ -179,9 +164,19 @@ public struct TableList<Item: Identifiable & Equatable, Row: View>: NSViewRepres
         }
 
         public func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-            guard let parent, row >= 0, row < items.count else { return nil }
-            let cell = tableView.makeView(withIdentifier: HostCell.id, owner: nil) as? HostCell ?? HostCell()
-            cell.show(AnyView(parent.row(items[row])))
+            guard let parent, items.indices.contains(row) else { return nil }
+            // The table already sizes each row. Recycle the hosting view directly.
+            let identifier = NSUserInterfaceItemIdentifier("SwiftKeyNavHostCell")
+            let content = parent.row(items[row])
+            let cell: NSHostingView<Row>
+            if let reused = tableView.makeView(withIdentifier: identifier, owner: nil) as? NSHostingView<Row> {
+                reused.rootView = content
+                cell = reused
+            } else {
+                cell = NSHostingView(rootView: content)
+                cell.identifier = identifier
+                cell.sizingOptions = []
+            }
             if parent.onRowShown != nil || (row == items.count - 1 && parent.onReachEnd != nil) {
                 let id = items[row].id
                 DispatchQueue.main.async { [weak self] in
@@ -194,74 +189,67 @@ public struct TableList<Item: Identifiable & Equatable, Row: View>: NSViewRepres
         }
 
         @objc func singleClicked() {
-            guard let parent, parent.activateOnSingleClick,
-                  let r = table?.clickedRow, r >= 0, r < items.count else { return }
-            activate(row: r)
+            if parent?.activateOnSingleClick == true { activate(row: table?.clickedRow ?? -1) }
         }
 
         @objc func doubleClicked() {
-            guard parent?.activateOnSingleClick != true else { return }
-            activate(row: table?.clickedRow ?? -1)
+            if parent?.activateOnSingleClick != true { activate(row: table?.clickedRow ?? -1) }
         }
 
         func activate(row r: Int) {
-            guard canSelect(r), let onActivate = parent?.onActivate else { return }
-            onActivate(items[r])
+            if canSelect(r) { parent?.onActivate?(items[r]) }
         }
 
         func key(_ ch: Character, row r: Int) -> Bool {
-            guard canSelect(r), let onKey = parent?.onKey else { return false }
-            return onKey(items[r], ch)
+            guard canSelect(r) else { return false }
+            return parent?.onKey?(items[r], ch) ?? false
         }
 
         public func menuNeedsUpdate(_ menu: NSMenu) {
             menu.removeAllItems()
-            menuActions = []
-            guard let parent, let r = table?.clickedRow, r >= 0, r < items.count,
-                  parent.isSelectable?(items[r]) ?? true,
-                  let entries = parent.contextMenu?(items[r]) else { return }
-            for (i, entry) in entries.enumerated() {
+            menuEntries = []
+            guard let row = table?.clickedRow, canSelect(row) else { return }
+            menuEntries = parent?.contextMenu?(items[row]) ?? []
+            for (i, entry) in menuEntries.enumerated() {
                 let item = NSMenuItem(title: entry.title, action: #selector(menuAction), keyEquivalent: "")
                 item.target = self
                 item.tag = i
                 menu.addItem(item)
-                menuActions.append(entry.action)
             }
         }
 
         @objc func menuAction(_ sender: NSMenuItem) {
-            guard sender.tag >= 0, sender.tag < menuActions.count else { return }
-            menuActions[sender.tag]()
+            guard menuEntries.indices.contains(sender.tag) else { return }
+            menuEntries[sender.tag].action()
         }
 
         public func tableViewSelectionDidChange(_ notification: Notification) {
             guard !applying, let table, let parent else { return }
-            let r = table.selectedRow
-            let id = r >= 0 && r < items.count ? items[r].id : nil
+            let row = table.selectedRow
+            let id = items.indices.contains(row) ? items[row].id : nil
             if id != parent.selection { parent.selection = id }
-            if r >= 0 { table.scrollRowToVisible(r) }
+            if row >= 0 { table.scrollRowToVisible(row) }
+
             dwellTask?.cancel()
             dwellID = nil
-            if canSelect(r), parent.onDwell != nil {
-                let id = items[r].id
-                dwellID = id
-                let delay = parent.dwellDuration
-                dwellTask = Task { [weak self] in
-                    do { try await Task.sleep(for: delay) } catch { return }
-                    guard let self, let row = self.table?.selectedRow, self.canSelect(row),
-                          self.items[row].id == id, self.parent?.selection == id else { return }
-                    self.parent?.onDwell?(self.items[row])
-                }
+            guard let id, canSelect(row), parent.onDwell != nil else { return }
+            dwellID = id
+            dwellTask = Task { [weak self, delay = parent.dwellDuration] in
+                do { try await Task.sleep(for: delay) } catch { return }
+                guard let self, let row = self.table?.selectedRow, self.canSelect(row),
+                      self.items[row].id == id, self.parent?.selection == id else { return }
+                self.parent?.onDwell?(self.items[row])
             }
         }
 
         func applySelection() {
             guard let table, let parent else { return }
-            let want = parent.selection.flatMap { id in items.firstIndex { $0.id == id } }
+            let selection = parent.selection
+            let want = selection.flatMap { id in items.firstIndex { $0.id == id } }
                 .flatMap { canSelect($0) ? $0 : nil } ?? -1
             // An insertion can move the selected item without changing the
             // user's choice. Preserve its pending callback across the reload.
-            if want < 0 || dwellID != parent.selection || parent.onDwell == nil {
+            if want < 0 || dwellID != selection || parent.onDwell == nil {
                 dwellTask?.cancel()
                 dwellID = nil
             }
@@ -275,75 +263,41 @@ public struct TableList<Item: Identifiable & Equatable, Row: View>: NSViewRepres
         }
     }
 
-    final class HostCell: NSTableCellView {
-        static var id: NSUserInterfaceItemIdentifier { .init("SwiftKeyNavHostCell") }
-        private let host = NSHostingView(rootView: AnyView(EmptyView()))
-
-        init() {
-            super.init(frame: .zero)
-            identifier = Self.id
-            host.translatesAutoresizingMaskIntoConstraints = false
-            host.sizingOptions = []
-            addSubview(host)
-            NSLayoutConstraint.activate([
-                host.leadingAnchor.constraint(equalTo: leadingAnchor),
-                host.trailingAnchor.constraint(equalTo: trailingAnchor),
-                host.topAnchor.constraint(equalTo: topAnchor),
-                host.bottomAnchor.constraint(equalTo: bottomAnchor),
-            ])
-        }
-
-        required init?(coder: NSCoder) { fatalError("not used") }
-
-        func show(_ view: AnyView) { host.rootView = view }
-    }
-
     public final class KeyTable: NSTableView {
-        var activate: (() -> Void)?
-        var onKey: ((Character) -> Bool)?
-        var onDownAtEnd: (() -> Void)?
-        var isSelectable: ((Int) -> Bool)?
-
         public override func keyDown(with event: NSEvent) {
+            let coordinator = target as? Coordinator
             let ev = KeyLayout.latin(event)
             let mods = ev.modifierFlags.intersection([.command, .option, .control, .shift])
-            let chStr = ev.charactersIgnoringModifiers
+            let chars = ev.charactersIgnoringModifiers
+            lazy var visible = rows(in: visibleRect)
 
-            if mods.isEmpty, ev.keyCode == KeyCode.returnKey || ev.keyCode == KeyCode.keypadEnter {
-                if ev.isARepeat { return }
-                if let activate { activate(); return }
-                return super.keyDown(with: event)
-            }
-
-            // Shift+G jumps to end (vim-style)
             let move: ListMotion.Move?
-            if mods == [.shift], chStr?.lowercased() == "g" {
+            switch (ev.keyCode, chars) {
+            case _ where mods == [.shift] && chars?.lowercased() == "g":
                 move = .end
-            } else if mods.isEmpty {
-                switch (ev.keyCode, chStr) {
-                case (KeyCode.up, _), (_, "k"): move = .up
-                case (KeyCode.down, _), (_, "j"): move = .down
-                case (KeyCode.home, _), (_, "g"): move = .home
-                case (KeyCode.end, _): move = .end
-                case (KeyCode.pageUp, _): move = .pageUp(max(1, rows(in: visibleRect).length - 1))
-                case (KeyCode.pageDown, _): move = .pageDown(max(1, rows(in: visibleRect).length - 1))
-                default: move = nil
-                }
-            } else {
-                move = nil
+            case _ where !mods.isEmpty:
+                return super.keyDown(with: event)
+            case (KeyCode.returnKey, _), (KeyCode.keypadEnter, _):
+                if ev.isARepeat { return }
+                guard let coordinator else { return super.keyDown(with: event) }
+                return coordinator.activate(row: selectedRow)
+            case (KeyCode.up, _), (_, "k"): move = .up
+            case (KeyCode.down, _), (_, "j"): move = .down
+            case (KeyCode.home, _), (_, "g"): move = .home
+            case (KeyCode.end, _): move = .end
+            case (KeyCode.pageUp, _): move = .pageUp(max(1, visible.length - 1))
+            case (KeyCode.pageDown, _): move = .pageDown(max(1, visible.length - 1))
+            default: move = nil
             }
 
             if let move {
-                let firstVisible = max(rows(in: visibleRect).location, 0)
+                let first = max(visible.location, 0)
                 if move == .down, numberOfRows > 0, selectedRow == numberOfRows - 1 {
-                    onDownAtEnd?()
+                    coordinator?.parent?.onReachEnd?()
                 }
                 if let next = ListMotion.target(
-                    move,
-                    selected: selectedRow,
-                    firstVisible: firstVisible,
-                    count: numberOfRows,
-                    isSelectable: isSelectable ?? { _ in true }
+                    move, selected: selectedRow, firstVisible: first, count: numberOfRows,
+                    isSelectable: { coordinator?.canSelect($0) ?? true }
                 ) {
                     selectRowIndexes([next], byExtendingSelection: false)
                     scrollRowToVisible(next)
@@ -351,10 +305,8 @@ public struct TableList<Item: Identifiable & Equatable, Row: View>: NSViewRepres
                 }
             }
 
-            if mods.isEmpty, !ev.isARepeat, let chStr, chStr.count == 1, let ch = chStr.first,
-               onKey?(ch) == true {
-                return
-            }
+            if mods.isEmpty, !ev.isARepeat, let chars, chars.count == 1, let ch = chars.first,
+               coordinator?.key(ch, row: selectedRow) == true { return }
             super.keyDown(with: event)
         }
     }

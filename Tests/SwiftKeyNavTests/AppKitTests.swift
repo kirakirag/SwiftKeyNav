@@ -54,7 +54,6 @@ final class AppKitTests: XCTestCase {
                              isSelectable: { $0.id != 1 }) { Text($0.title) }
         let c = view.makeCoordinator()
         c.parent = view
-        c.items = rows
         for i in [-1, 0, 1, 2] {
             c.activate(row: i)
             XCTAssertEqual(c.key("d", row: i), i == 1)
@@ -62,27 +61,63 @@ final class AppKitTests: XCTestCase {
         XCTAssertEqual(activated, [2])
     }
 
+    private typealias TestList = TableList<Row, Text>
+
+    @MainActor
+    private func makeTable(_ view: TestList) -> (TestList.Coordinator, TestList.KeyTable) {
+        _ = NSApplication.shared
+        let c = view.makeCoordinator()
+        c.parent = view
+        let table = TestList.KeyTable()
+        table.addTableColumn(NSTableColumn(identifier: .init("row")))
+        table.dataSource = c
+        table.target = c
+        c.table = table
+        table.reloadData()
+        return (c, table)
+    }
+
+    @MainActor
+    func testTableRoutesKeysToTheSelectedItem() async throws {
+        let rows = [Row(id: 1, title: "Header"), Row(id: 2, title: "Item")]
+        var actions: [String] = []
+        let view = TableList(items: rows, selection: .constant(nil),
+                             onActivate: { actions.append($0.title) },
+                             onKey: { item, ch in actions.append("\(ch) \(item.id)"); return true },
+                             isSelectable: { $0.id != 1 }) { Text($0.title) }
+        let (c, table) = makeTable(view)
+        defer { withExtendedLifetime(c) {} }
+        func press(_ chars: String, _ code: UInt16, repeating: Bool = false) throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
+                context: nil, characters: chars, charactersIgnoringModifiers: chars, isARepeat: repeating, keyCode: code
+            ))
+            table.keyDown(with: event)
+        }
+        try press("j", 38)
+        XCTAssertEqual(table.selectedRow, 1)
+        try press("d", 2)
+        try press("\r", KeyCode.returnKey, repeating: true)
+        try press("\r", KeyCode.keypadEnter)
+        XCTAssertEqual(actions, ["d 2", "Item"])
+    }
+
     @MainActor
     func testDwellSurvivesInsertionButCancelsOnRealSelectionChange() async {
-        _ = NSApplication.shared
         let rows = [Row(id: 1, title: "First"), Row(id: 2, title: "Second")]
         var selection: Int?
         var titles: [String] = []
-        let view = TableList(items: rows, selection: Binding(get: { selection }, set: { selection = $0 }),
-                             onDwell: { titles.append($0.title) }, dwellDuration: .zero) { Text($0.title) }
-        let c = view.makeCoordinator()
-        c.parent = view
-        c.items = rows
-        let table = TableList<Row, Text>.KeyTable()
-        table.dataSource = c
-        c.table = table
-        table.reloadData()
+        func view(_ items: [Row]) -> TestList {
+            TableList(items: items, selection: Binding(get: { selection }, set: { selection = $0 }),
+                      onDwell: { titles.append($0.title) }, dwellDuration: .zero) { Text($0.title) }
+        }
+        let (c, table) = makeTable(view(rows))
         table.selectRowIndexes([0], byExtendingSelection: false)
         let change = Notification(name: NSTableView.selectionDidChangeNotification, object: table)
         c.tableViewSelectionDidChange(change)
         XCTAssertEqual(selection, 1)
 
-        c.items = [Row(id: 3, title: "New"), Row(id: 1, title: "Updated"), rows[1]]
+        c.parent = view([Row(id: 3, title: "New"), Row(id: 1, title: "Updated"), rows[1]])
         table.reloadData()
         c.applySelection()
         XCTAssertEqual(table.selectedRow, 1)
@@ -100,26 +135,21 @@ final class AppKitTests: XCTestCase {
 
     @MainActor
     func testDwellFollowsTheSelectedIDAndUsesFreshContent() async {
-        _ = NSApplication.shared
         let rows = [Row(id: 1, title: "Old"), Row(id: 2, title: "Second")]
         var titles: [String] = []
-        let view = TableList(items: rows, selection: .constant(1),
-                             onDwell: { titles.append($0.title) }, dwellDuration: .zero) { Text($0.title) }
-        let c = view.makeCoordinator()
-        c.parent = view
-        c.items = rows
-        let table = TableList<Row, Text>.KeyTable()
-        table.dataSource = c
-        c.table = table
-        table.reloadData()
+        func view(_ items: [Row]) -> TestList {
+            TableList(items: items, selection: .constant(1),
+                      onDwell: { titles.append($0.title) }, dwellDuration: .zero) { Text($0.title) }
+        }
+        let (c, table) = makeTable(view(rows))
         table.selectRowIndexes([0], byExtendingSelection: false)
         let change = Notification(name: NSTableView.selectionDidChangeNotification, object: table)
         c.tableViewSelectionDidChange(change)
-        c.items[0] = Row(id: 1, title: "Updated")
+        c.parent = view([Row(id: 1, title: "Updated"), rows[1]])
         await c.dwellTask?.value
         XCTAssertEqual(titles, ["Updated"])
         c.tableViewSelectionDidChange(change)
-        c.items = [rows[1]]
+        c.parent = view([rows[1]])
         await c.dwellTask?.value
         XCTAssertEqual(titles, ["Updated"])
     }
